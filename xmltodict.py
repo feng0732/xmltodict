@@ -34,9 +34,20 @@ class _DictSAXHandler:
         namespaces=None,
         force_list=None,
         comment_key="#comment",
+        process_namespaces=False,
+        namespace_context=False,
     ):
         self.path = []
         self.stack = []
+        # One entry per open element holding the namespace bindings in effect
+        # there (inherited declarations plus the element's own declarations).
+        # Only tracked in streaming mode, where each event needs its own
+        # snapshot; scopes are built copy-on-write so bindings handed to an
+        # earlier callback can never be rewritten by later siblings.
+        self.namespace_scopes = []
+        self.process_namespaces = process_namespaces
+        # Delivery is only meaningful when items are streamed to a callback.
+        self.namespace_context = namespace_context and item_depth > 0
         self.data = []
         self._separator_pending = False
         self.item = None
@@ -80,10 +91,57 @@ class _DictSAXHandler:
     def startNamespaceDecl(self, prefix, uri):
         self.namespace_declarations[prefix or ''] = uri
 
+    def _element_declarations(self, attrs):
+        """Return the namespace declarations that apply to this element.
+
+        With namespace processing expat reports declarations through
+        `startNamespaceDecl`; otherwise they arrive as ordinary attributes.
+        """
+        if self.process_namespaces:
+            return self.namespace_declarations
+        declarations = {}
+        for key, value in attrs.items():
+            if key == 'xmlns':
+                declarations[''] = value
+            elif key.startswith('xmlns:'):
+                declarations[key[6:]] = value
+        return declarations
+
+    def _push_namespace_scope(self, declarations):
+        parent = self.namespace_scopes[-1] if self.namespace_scopes else {}
+        if not declarations:
+            # Inherit the parent snapshot as-is. Scopes are never mutated once
+            # another scope treats them as its parent, so sharing is safe.
+            self.namespace_scopes.append(parent)
+            return
+        scope = dict(parent)
+        for prefix, uri in declarations.items():
+            if uri:
+                scope[prefix] = uri
+            else:
+                # `xmlns=""` / `xmlns:p=""` undo the default or a prefix.
+                scope.pop(prefix, None)
+        self.namespace_scopes.append(scope)
+
+    def _pop_namespace_scope(self):
+        if self.namespace_context and self.namespace_scopes:
+            self.namespace_scopes.pop()
+
+    def _current_namespace_context(self):
+        """Return a snapshot of the bindings in effect for the current element.
+
+        A fresh dict is handed out so a callback that keeps or mutates the
+        value cannot alter the parser's scope or any other event.
+        """
+        scope = self.namespace_scopes[-1] if self.namespace_scopes else {}
+        return dict(scope)
+
     def startElement(self, full_name, attrs):
         self._separator_pending = True
         name = self._build_name(full_name)
         attrs = self._attrs_to_dict(attrs)
+        if self.namespace_context:
+            self._push_namespace_scope(self._element_declarations(attrs))
         if self.namespace_declarations:
             if not attrs:
                 attrs = self.dict_constructor()
@@ -128,7 +186,14 @@ class _DictSAXHandler:
             else:
                 item = data
 
-            should_continue = self.item_callback(self.path, item)
+            if self.namespace_context:
+                # Snapshot before leaving the element; later declarations and
+                # sibling scopes must not be able to change this event.
+                context = self._current_namespace_context()
+                self._pop_namespace_scope()
+                should_continue = self.item_callback(self.path, item, context)
+            else:
+                should_continue = self.item_callback(self.path, item)
             if not should_continue:
                 raise ParsingInterrupted
             # Reset state for the parent context without keeping a reference to
@@ -140,6 +205,7 @@ class _DictSAXHandler:
                 self.data = []
             self.path.pop()
             return
+        self._pop_namespace_scope()
         if self.stack:
             data = (None if not self.data
                     else ''.join(self.data))
@@ -223,7 +289,8 @@ class _DictSAXHandler:
 
 
 def parse(xml_input, encoding=None, expat=expat, process_namespaces=False,
-          namespace_separator=':', disable_entities=True, process_comments=False, **kwargs):
+          namespace_separator=':', disable_entities=True, process_comments=False,
+          namespace_context=False, **kwargs):
     """Parse the given XML input and convert it into a dictionary.
 
     `xml_input` can be a string, a bytes object, a file-like object, or an
@@ -256,6 +323,31 @@ def parse(xml_input, encoding=None, expat=expat, process_namespaces=False,
     root to the item (name-attribs pairs), and the `item` (dict). If the
     callback's return value is false-ish, parsing will be stopped with the
     :class:`ParsingInterrupted` exception.
+
+    When `namespace_context` is `True`, the callback receives a third argument:
+    a dict mapping every prefix that is in scope for the streamed element to
+    its namespace URI (the default namespace, if any, is keyed by `''`). The
+    dict is a snapshot made for that event: later declarations and elements
+    that have already been closed cannot change it, and prefixes rebound by
+    descendant scopes are reported with the binding that was actually in
+    effect. This lets names and qualified values such as `q:name` be resolved
+    after the item leaves the document. The flag only affects streaming mode;
+    the callback is then invoked with the extra argument.
+
+    Streaming example with namespace context::
+
+        >>> def handle(path, item, ns):
+        ...     print(item, ns)
+        ...     return True
+        ...
+        >>> xml = ('<root xmlns:q="urn:one">'
+        ...        '<a><item q:t="x"/></a>'
+        ...        '<a xmlns:q="urn:two"><item q:t="x"/></a>'
+        ...        '</root>')
+        >>> xmltodict.parse(xml, item_depth=3, item_callback=handle,
+        ...                 namespace_context=True)
+        {'@q:t': 'x'} {'q': 'urn:one'}
+        {'@q:t': 'x'} {'q': 'urn:two'}
 
     Streaming example::
 
@@ -362,6 +454,8 @@ def parse(xml_input, encoding=None, expat=expat, process_namespaces=False,
         indentation or padding intact.
     """
     handler = _DictSAXHandler(namespace_separator=namespace_separator,
+                              process_namespaces=process_namespaces,
+                              namespace_context=namespace_context,
                               **kwargs)
     if isinstance(xml_input, str):
         encoding = encoding or 'utf-8'

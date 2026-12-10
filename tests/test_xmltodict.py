@@ -482,6 +482,156 @@ def test_namespace_ignore():
     assert parse(xml) == d
 
 
+def _stream_with_context(xml, depth, **kwargs):
+    events = []
+
+    def callback(path, item, namespaces):
+        events.append((list(path), item, namespaces))
+        return True
+
+    result = parse(xml, item_depth=depth, item_callback=callback,
+                   namespace_context=True, **kwargs)
+    assert result is None
+    return events
+
+
+def test_streaming_namespace_context_inherits_and_rebinds():
+    xml = """
+    <root xmlns:q="urn:one">
+      <branch><leaf q:t="first"/></branch>
+      <branch xmlns:q="urn:two"><leaf q:t="second"/></branch>
+      <branch><leaf q:t="third"/></branch>
+    </root>
+    """
+    events = _stream_with_context(xml, 3)
+    assert [item for _, item, _ in events] == [
+        {'@q:t': 'first'}, {'@q:t': 'second'}, {'@q:t': 'third'}]
+    assert [ns for _, _, ns in events] == [
+        {'q': 'urn:one'}, {'q': 'urn:two'}, {'q': 'urn:one'}]
+
+
+def test_streaming_namespace_context_matches_path_declarations():
+    # The delivered bindings must let a detached item resolve a qualified
+    # value exactly as it would in place.
+    xml = """
+    <root xmlns:q="urn:one" xmlns:p="urn:p">
+      <branch xmlns:q="urn:two"><leaf q:t="v" p:u="w"/></branch>
+    </root>
+    """
+    events = _stream_with_context(xml, 3)
+    (_, item, scope), = events
+    assert item == {'@q:t': 'v', '@p:u': 'w'}
+    assert scope == {'q': 'urn:two', 'p': 'urn:p'}
+
+
+def test_streaming_namespace_context_includes_default_namespace():
+    xml = '<root xmlns="urn:d"><leaf x="1"/></root>'
+    events = _stream_with_context(xml, 2)
+    assert events[0][2] == {'': 'urn:d'}
+    assert events[0][1] == {'@x': '1'}
+
+
+def test_streaming_namespace_context_honors_undeclaration():
+    xml = ('<root xmlns="urn:d" xmlns:q="urn:one">'
+           '<leaf xmlns="" xmlns:q=""/></root>')
+    events = _stream_with_context(xml, 2)
+    assert events[0][2] == {}
+
+
+def test_streaming_namespace_context_includes_own_declarations():
+    xml = '<root><leaf xmlns:q="urn:self" q:t="1"/></root>'
+    events = _stream_with_context(xml, 2)
+    assert events[0][2] == {'q': 'urn:self'}
+
+
+@pytest.mark.parametrize('process_namespaces', [False, True])
+def test_streaming_namespace_context_works_in_both_modes(process_namespaces):
+    xml = ('<root xmlns:q="urn:one"><a><leaf q:t="1"/></a>'
+           '<a xmlns:q="urn:two"><leaf q:t="2"/></a></root>')
+    events = _stream_with_context(xml, 3,
+                                  process_namespaces=process_namespaces)
+    assert [ns for _, _, ns in events] == [{'q': 'urn:one'}, {'q': 'urn:two'}]
+
+
+@pytest.mark.parametrize('chunk_size', [1, 2, 5, 7])
+def test_streaming_namespace_context_is_chunk_boundary_invariant(chunk_size):
+    xml = ('<root xmlns:q="urn:one"><a><leaf q:t="1"/></a>'
+           '<a xmlns:q="urn:two"><leaf q:t="2"/></a>'
+           '<a><leaf q:t="3"/></a></root>')
+    expected = _stream_with_context(xml, 3)
+    chunks = (xml[i:i + chunk_size] for i in range(0, len(xml), chunk_size))
+    assert _stream_with_context(chunks, 3) == expected
+
+
+def test_streaming_namespace_context_not_rewritten_by_later_events():
+    xml = ('<root><a xmlns:q="urn:one"><leaf q:t="1"/></a>'
+           '<a xmlns:q="urn:two"><leaf q:t="2"/></a>'
+           '<a xmlns:q="urn:three"><leaf q:t="3"/></a></root>')
+    held = []
+    parse(xml, item_depth=3, namespace_context=True,
+          item_callback=lambda path, item, ns: held.append(ns) or True)
+    assert held == [{'q': 'urn:one'}, {'q': 'urn:two'}, {'q': 'urn:three'}]
+
+
+def test_streaming_namespace_context_snapshots_are_isolated():
+    xml = ('<root><a xmlns:q="urn:one"><leaf q:t="1"/></a>'
+           '<a xmlns:q="urn:two"><leaf q:t="2"/></a></root>')
+
+    def callback(path, item, ns):
+        ns['mutated'] = True
+        return True
+
+    parse(xml, item_depth=3, namespace_context=True, item_callback=callback)
+    # A callback mutating its snapshot must not affect later events.
+    events = _stream_with_context(xml, 3)
+    assert events[0][2] == {'q': 'urn:one'}
+    assert events[1][2] == {'q': 'urn:two'}
+
+
+def test_streaming_namespace_context_applies_namespace_mapping():
+    xml = ('<root xmlns:a="http://a.com/"><leaf a:t="1"/></root>')
+    namespaces = {'http://a.com/': 'ns_a'}
+    events = _stream_with_context(xml, 2, process_namespaces=True,
+                                  namespaces=namespaces)
+    assert events[0][1] == {'@ns_a:t': '1'}
+    assert events[0][2] == {'a': 'http://a.com/'}
+
+
+def test_streaming_namespace_context_disabled_uses_two_arguments():
+    calls = []
+    parse('<root><leaf/></root>', item_depth=2,
+          item_callback=lambda path, item: calls.append(item) or True)
+    assert calls == [None]
+
+
+def test_namespace_context_flag_is_inert_without_streaming():
+    xml = '<root xmlns:q="urn:one"><leaf q:t="1"/></root>'
+    assert parse(xml, namespace_context=True) == parse(xml)
+    assert (parse(xml, namespace_context=True, process_namespaces=True)
+            == parse(xml, process_namespaces=True))
+
+
+def test_streaming_namespace_context_resolves_qualified_value():
+    # A leaf whose value is a QName (`q:X`) can be resolved after delivery by
+    # looking the prefix up in the accompanying context.
+    xml = """
+    <root xmlns:q="urn:one">
+      <set><item t="q:X"/></set>
+      <set xmlns:q="urn:two"><item t="q:X"/></set>
+      <set><item t="q:X"/></set>
+    </root>
+    """
+    resolved = []
+
+    def callback(path, item, namespaces):
+        prefix, _, local = item['@t'].partition(':')
+        resolved.append((namespaces.get(prefix), local))
+        return True
+
+    parse(xml, item_depth=3, namespace_context=True, item_callback=callback)
+    assert resolved == [('urn:one', 'X'), ('urn:two', 'X'), ('urn:one', 'X')]
+
+
 def test_force_list_basic():
     xml = """
     <servers>
@@ -725,6 +875,43 @@ def test_streaming_memory_usage(separator, depth):
 
     # Compare growth rather than imposing an interpreter-specific limit on
     # parser setup. Retaining separators or comments grows by over 1 MiB.
+    small_peak = measure_peak(1000)
+    large_peak = measure_peak(20000)
+    assert large_peak < small_peak + 64 * 1024, (small_peak, large_peak)
+
+
+def test_streaming_namespace_context_memory_is_bounded():
+    # The per-event scope snapshots must be released with their events rather
+    # than accumulate across a long stream.
+    try:
+        import tracemalloc
+    except ImportError:
+        pytest.skip("tracemalloc not available")
+
+    def xml_gen(num_items):
+        yield '<a xmlns:q="urn:one">'
+        for i in range(num_items):
+            yield f'<b xmlns:q="urn:{i % 3}"><leaf q:t="{i}"/></b>'
+        yield '</a>'
+
+    def measure_peak(num_items):
+        count = 0
+
+        def cb(path, item, namespaces):
+            nonlocal count
+            count += 1
+            return True
+
+        tracemalloc.start()
+        try:
+            parse(xml_gen(num_items), item_depth=3, item_callback=cb,
+                  namespace_context=True)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert count == num_items
+        return peak
+
     small_peak = measure_peak(1000)
     large_peak = measure_peak(20000)
     assert large_peak < small_peak + 64 * 1024, (small_peak, large_peak)

@@ -102,6 +102,28 @@ Chris Potter
 ...
 ```
 
+### Namespace context in streaming mode
+
+A streamed item is detached from the document, so a qualified name such as `q:t` (in an attribute key or a value like `xsi:type`) can no longer be resolved from the surrounding elements. Pass `namespace_context=True` to receive the *in-scope* namespace bindings as a third argument to `item_callback`: a dict that maps each prefix to its namespace URI (the default namespace, when present, is keyed by `''`).
+
+```python
+>>> def handle(_, leaf, ns):
+...     print(leaf, ns)
+...     return True
+>>> xml = '''<root xmlns:q="urn:one">
+...   <branch><leaf q:t="a"/></branch>
+...   <branch xmlns:q="urn:two"><leaf q:t="b"/></branch>
+...   <branch><leaf q:t="c"/></branch>
+... </root>'''
+>>> xmltodict.parse(xml, item_depth=3, item_callback=handle,
+...                 namespace_context=True)
+{'@q:t': 'a'} {'q': 'urn:one'}
+{'@q:t': 'b'} {'q': 'urn:two'}
+{'@q:t': 'c'} {'q': 'urn:one'}
+```
+
+Each event receives a snapshot taken while the element is open. Later declarations and siblings cannot rewrite bindings already handed to an earlier callback, prefixes rebound by a descendant scope report the binding that was actually in effect, and `xmlns=""` (or `xmlns:q=""`) removes the default (or `q`) binding. The snapshot is independent of how the input is split into chunks. This flag is opt-in and does not change the default two-argument callback.
+
 It can also be used from the command line to pipe objects to a script like this:
 
 ```python
@@ -233,6 +255,7 @@ Parse XML input into a Python dictionary.
 - `force_list=None`: Force list values for specific elements. Can be a boolean (True/False), a tuple of element names to force lists for, or a callable function that receives (path, key, value) and returns True/False. Useful for elements that may appear once or multiple times to ensure consistent list output. In streaming mode, `force_list` applies to retained values. With `process_comments=True`, use `postprocessor` to observe comments outside the streamed items as well.
 - `item_depth=0`: Depth at which to call `item_callback`.
 - `item_callback=lambda *args: True`: Function called on items at `item_depth`.
+- `namespace_context=False`: In streaming mode, pass the in-scope namespace bindings (`{prefix: uri}`, default namespace keyed by `''`) as a third argument to `item_callback`. Each event gets an immutable snapshot, so later declarations cannot change bindings already delivered.
 - `comment_key='#comment'`: Key used for XML comments when `process_comments=True`. Only used when `process_comments=True`. Comments can be preserved but multiple top-level comments may not retain order.
 
 ### xmltodict.unparse()
