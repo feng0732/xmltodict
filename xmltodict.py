@@ -34,12 +34,16 @@ class _DictSAXHandler:
         namespaces=None,
         force_list=None,
         comment_key="#comment",
+        ordered_content=False,
+        content_key="#content",
     ):
         self.path = []
         self.stack = []
         self.data = []
         self._separator_pending = False
         self.item = None
+        self.content = []
+        self._content_data = []
         self.item_depth = item_depth
         self.xml_attribs = xml_attribs
         self.item_callback = item_callback
@@ -55,6 +59,8 @@ class _DictSAXHandler:
         self.namespace_declarations = dict_constructor()
         self.force_list = force_list
         self.comment_key = comment_key
+        self.ordered_content = ordered_content
+        self.content_key = content_key
 
     def _build_name(self, full_name):
         if self.namespaces is None:
@@ -91,7 +97,12 @@ class _DictSAXHandler:
             self.namespace_declarations = self.dict_constructor()
         self.path.append((name, attrs or None))
         if len(self.path) >= self.item_depth:
-            self.stack.append((self.item, self.data))
+            if self.ordered_content:
+                # Character data seen since the last boundary belongs to the
+                # element that is currently open; close that text node before
+                # descending into the child.
+                self._flush_text()
+            self.stack.append((self.item, self.data, self.content))
             if self.xml_attribs:
                 attr_entries = []
                 for key, value in attrs.items():
@@ -107,10 +118,13 @@ class _DictSAXHandler:
                 attrs = None
             self.item = attrs or None
             self.data = []
+            self.content = []
 
     def endElement(self, full_name):
         self._separator_pending = True
         name = self._build_name(full_name)
+        if self.ordered_content:
+            self._flush_text()
         # If we just closed an item at the streaming depth, emit it and drop it
         # without attaching it back to its parent. This avoids accumulating all
         # streamed items in memory when using item_depth > 0.
@@ -122,6 +136,8 @@ class _DictSAXHandler:
                 data = data.strip() or None
             if data and self._should_force_cdata(name, data) and item is None:
                 item = self.dict_constructor()
+            if self.ordered_content:
+                item = self._attach_content(item, self.content)
             if item is not None:
                 if data:
                     self.push_data(item, self.cdata_key, data)
@@ -134,30 +150,39 @@ class _DictSAXHandler:
             # Reset state for the parent context without keeping a reference to
             # the emitted item.
             if self.stack:
-                self.item, self.data = self.stack.pop()
+                self.item, self.data, self.content = self.stack.pop()
             else:
                 self.item = None
                 self.data = []
+                self.content = []
             self.path.pop()
             return
         if self.stack:
             data = (None if not self.data
                     else ''.join(self.data))
             item = self.item
-            self.item, self.data = self.stack.pop()
+            content = self.content
+            self.item, self.data, self.content = self.stack.pop()
             if self.strip_whitespace and data:
                 data = data.strip() or None
             if data and self._should_force_cdata(name, data) and item is None:
                 item = self.dict_constructor()
+            if self.ordered_content:
+                item = self._attach_content(item, content)
             if item is not None:
                 if data:
                     self.push_data(item, self.cdata_key, data)
                 self.item = self.push_data(self.item, name, item)
+                node = item
             else:
                 self.item = self.push_data(self.item, name, data)
+                node = data
+            if self.ordered_content:
+                self.content.append(self.dict_constructor([(name, node)]))
         else:
             self.item = None
             self.data = []
+            self.content = []
         self.path.pop()
 
     def characters(self, data):
@@ -168,7 +193,36 @@ class _DictSAXHandler:
         if self.data and self._separator_pending and self.cdata_separator:
             self.data.append(self.cdata_separator)
         self.data.append(data)
+        if self.ordered_content:
+            self._content_data.append(data)
         self._separator_pending = False
+
+    def _flush_text(self):
+        # Coalesce the character data accumulated since the last element or
+        # comment boundary into a single text node. Expat may deliver one
+        # text node through several `characters` callbacks (e.g. when the
+        # input is fed in chunks); those fragments must not become separate
+        # content nodes, so the content sequence is identical no matter how
+        # the input is split.
+        if not self._content_data:
+            return
+        text = ''.join(self._content_data)
+        self._content_data = []
+        if self.strip_whitespace:
+            text = text.strip()
+        if text:
+            self.content.append(text)
+
+    def _attach_content(self, item, content):
+        # Attach the ordered content list to the element being closed. When
+        # the element would otherwise be a plain string or None, it is
+        # promoted to a dict so the ordering information is not lost.
+        if not content:
+            return item
+        if item is None:
+            item = self.dict_constructor()
+        item[self.content_key] = content
+        return item
 
     def comments(self, data):
         self._separator_pending = True
@@ -178,6 +232,10 @@ class _DictSAXHandler:
             if self.postprocessor is not None:
                 self.postprocessor(self.path, self.comment_key, data)
             return
+        if self.ordered_content:
+            self._flush_text()
+            self.content.append(
+                self.dict_constructor([(self.comment_key, data)]))
         self.item = self.push_data(self.item, self.comment_key, data)
 
     def push_data(self, item, key, data):
@@ -360,6 +418,27 @@ def parse(xml_input, encoding=None, expat=expat, process_namespaces=False,
         at the default `True`, comments will have leading and trailing
         whitespace removed. Disable `strip_whitespace` to keep comment
         indentation or padding intact.
+
+    If `ordered_content` is `True`, every element that contains character
+    data, child elements or comments also gets a `content_key` entry
+    (default `'#content'`): a list that preserves the document order of
+    those nodes. Text nodes appear as plain strings, child elements as
+    single-entry ``{name: value}`` dictionaries and comments (when
+    `process_comments` is enabled) as ``{comment_key: text}`` dictionaries.
+    Character data that the parser splits across input chunks is coalesced
+    into a single text node, so the content sequence is identical no matter
+    how the input is fed. In streaming mode the list is delivered with each
+    item and released together with it, so memory stays bounded by the item
+    size. Elements that would normally be a plain string (or `None`) are
+    promoted to a dictionary when they have ordered content to report.
+    Example::
+
+        >>> xmltodict.parse('<p>Hello <b>world</b>!</p>', ordered_content=True)
+        {'p': {'b': {'#text': 'world', '#content': ['world']},
+               '#text': 'Hello !',
+               '#content': ['Hello',
+                            {'b': {'#text': 'world', '#content': ['world']}},
+                            '!']}}
     """
     handler = _DictSAXHandler(namespace_separator=namespace_separator,
                               **kwargs)

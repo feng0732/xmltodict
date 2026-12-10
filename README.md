@@ -141,6 +141,21 @@ $ gunzip -c enwiki.dicts.gz | python script2.py
 ...
 ```
 
+## Ordered mixed content
+
+By default, text fragments and child elements are merged into the dict and their relative order in the document is lost. With `ordered_content=True`, every element that has character data, child elements or comments also gets a `#content` entry (configurable via `content_key`): a list that preserves the document order of those nodes. Text nodes appear as plain strings, child elements as single-entry `{name: value}` dicts and comments (with `process_comments=True`) as `{comment_key: text}` dicts:
+
+```python
+>>> xmltodict.parse('<p>Hello <b>world</b>!</p>', ordered_content=True)
+{'p': {'b': {'#text': 'world', '#content': ['world']},
+       '#text': 'Hello !',
+       '#content': ['Hello',
+                    {'b': {'#text': 'world', '#content': ['world']}},
+                    '!']}}
+```
+
+Character data split by the parser across input chunks is coalesced into a single text node, so the content sequence is identical no matter how the input is fed. In streaming mode the list is delivered with each item and released together with it, so memory stays bounded by the item size. Note that elements that would normally be a plain string (or `None`) are promoted to a dict when they have ordered content to report.
+
 ## Roundtripping
 
 You can also convert in the other direction, using the `unparse()` method:
@@ -234,6 +249,8 @@ Parse XML input into a Python dictionary.
 - `item_depth=0`: Depth at which to call `item_callback`.
 - `item_callback=lambda *args: True`: Function called on items at `item_depth`.
 - `comment_key='#comment'`: Key used for XML comments when `process_comments=True`. Only used when `process_comments=True`. Comments can be preserved but multiple top-level comments may not retain order.
+- `ordered_content=False`: Preserve the document order of text fragments, child elements and comments in a `content_key` list on each element. See [Ordered mixed content](#ordered-mixed-content).
+- `content_key='#content'`: Key used for the ordered content list when `ordered_content=True`.
 
 ### xmltodict.unparse()
 
