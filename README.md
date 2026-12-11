@@ -115,6 +115,12 @@ while True:
         print(item['title'])
 ```
 
+The `path` handed to each `item_callback` is an independent snapshot of the
+element's ancestors (name/attribute pairs), not the parser's live state. It
+remains valid after the callback returns or parsing finishes, so records can be
+stored as delivered, and mutating one record's path cannot affect other records
+or subsequent parsing.
+
 ```sh
 $ bunzip2 -c enwiki-pages-articles.xml.bz2 | python -m xmltodict 2 | python myscript.py
 AccessibleComputing

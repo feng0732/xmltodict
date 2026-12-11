@@ -762,6 +762,140 @@ def test_streaming_ignores_parent_data(strip_whitespace, input_mode):
     ]
 
 
+def test_streaming_path_snapshot_survives_parse():
+    # A path retained by the callback must keep describing the element's
+    # ancestors after parsing completes, instead of collapsing to [] (#653).
+    xml = ('<root id="r">'
+           '<row id="1"><v>a</v></row>'
+           '<row id="2"><v>b</v></row>'
+           '</root>')
+    saved = []
+    parse(xml, item_depth=2,
+          item_callback=lambda path, item: saved.append((path, item)) or True)
+    assert [p for p, _ in saved] == [
+        [('root', {'id': 'r'}), ('row', {'id': '1'})],
+        [('root', {'id': 'r'}), ('row', {'id': '2'})],
+    ]
+    # Every delivered path is an independent object, not the parser's own list.
+    assert saved[0][0] is not saved[1][0]
+
+
+def test_streaming_path_records_are_isolated():
+    # Mutating one delivered record must not affect other records or the
+    # parser's subsequent deliveries, including ancestor attribute dicts and
+    # nested namespace declaration mappings.
+    xml = ('<root xmlns:ns="http://x">'
+           '<a xmlns:m="http://m1"><b>1</b><b>2</b></a>'
+           '</root>')
+    seen = []
+
+    def cb(path, item):
+        seen.append(path)
+        if len(seen) == 1:
+            path[0][1]['xmlns']['ns'] = 'tampered-root'
+            path[1][1]['xmlns']['m'] = 'tampered-a'
+            # The leaf tuple carries no attrs; replace it in the delivered
+            # list and ensure this change stays local to record 1.
+            path[2] = (path[2][0], {'injected': True})
+        return True
+
+    parse(xml, item_depth=3, item_callback=cb, process_namespaces=True)
+    assert seen[0][0][1]['xmlns']['ns'] == 'tampered-root'
+    assert seen[0][1][1]['xmlns']['m'] == 'tampered-a'
+    assert seen[0][2][1] == {'injected': True}
+    # The second record is unaffected by the first record's mutations.
+    assert seen[1][0][1] == {'xmlns': {'ns': 'http://x'}}
+    assert seen[1][1][1] == {'xmlns': {'m': 'http://m1'}}
+    assert seen[1][2] == ('b', None)
+
+
+def test_streaming_path_none_attrs_isolated():
+    # Elements without attributes deliver None, and snapshotting must keep
+    # those None entries intact rather than sharing mutable placeholders.
+    xml = '<a><b>1</b><b>2</b></a>'
+    seen = []
+    parse(xml, item_depth=2,
+          item_callback=lambda path, item: seen.append(path) or True)
+    assert seen == [[('a', None), ('b', None)],
+                    [('a', None), ('b', None)]]
+    seen[0][0] = ('changed', {'k': 'v'})
+    assert seen[1] == [('a', None), ('b', None)]
+
+
+@pytest.mark.parametrize('chunk_size', [1, 2, 3, 7, 64])
+def test_streaming_path_invariant_to_byte_splitting(chunk_size):
+    # Any byte-level split of the input, including mid-character splits, must
+    # deliver the same path context as the whole-document parse.
+    xml = ('<root id="r"><row id="1">café</row>'
+           '<row id="2">naïve</row></root>').encode('utf-8')
+    expected = []
+    parse(xml, item_depth=2,
+          item_callback=lambda path, item:
+          expected.append((path, item)) or True)
+
+    chunks = (xml[i:i + chunk_size]
+              for i in range(0, len(xml), chunk_size))
+    delivered = []
+    parse(chunks, item_depth=2,
+          item_callback=lambda path, item:
+          delivered.append((path, item)) or True)
+    assert delivered == expected
+
+
+def test_streaming_path_memory_bounded_by_nesting():
+    # Parser-held state must scale with current nesting depth, not the number
+    # of events already consumed: after each streamed item is emitted the
+    # internal stack is popped back to the parent context.
+    import xmltodict
+    handler = xmltodict._DictSAXHandler(
+        item_depth=2, item_callback=lambda path, item: True)
+    from xml.parsers import expat as _expat
+    parser = _expat.ParserCreate()
+    parser.StartElementHandler = handler.startElement
+    parser.EndElementHandler = handler.endElement
+    parser.CharacterDataHandler = handler.characters
+
+    observed_stack_sizes = []
+
+    def observe(path, item):
+        # The callback runs just before the item frame is popped, so the stack
+        # still holds exactly the frames for the current nesting depth. It
+        # must stay at that size no matter how many siblings were consumed.
+        observed_stack_sizes.append(len(handler.stack))
+        assert len(handler.path) == 2
+        return True
+
+    handler.item_callback = observe
+    many = ('<a>' + ''.join(f'<b id="{i}">{i}</b>' for i in range(500))
+            + '</a>').encode('utf-8')
+    parser.Parse(many, True)
+    assert len(observed_stack_sizes) == 500
+    # The stack holds only frames at or below item_depth (shallower ancestors
+    # are never pushed), so its size stays constant however many siblings were
+    # already consumed.
+    assert set(observed_stack_sizes) == {1}
+    assert handler.stack == []
+    assert handler.path == []
+
+    # Adding deeper ancestors above the streaming depth changes nothing:
+    # retained state still does not grow with the number of streamed items.
+    deep_handler = xmltodict._DictSAXHandler(
+        item_depth=3, item_callback=lambda path, item: True)
+    deep_sizes = []
+    deep_handler.item_callback = (
+        lambda path, item: deep_sizes.append(len(deep_handler.stack)) or True)
+    parser2 = _expat.ParserCreate()
+    parser2.StartElementHandler = deep_handler.startElement
+    parser2.EndElementHandler = deep_handler.endElement
+    parser2.CharacterDataHandler = deep_handler.characters
+    deep_xml = ('<a><c>' + ''.join(f'<b>{i}</b>' for i in range(300))
+                + '</c></a>').encode('utf-8')
+    parser2.Parse(deep_xml, True)
+    assert set(deep_sizes) == {1}
+    assert deep_handler.stack == []
+    assert deep_handler.path == []
+
+
 def test_streaming_postprocesses_discarded_comments():
     calls = []
     items = []

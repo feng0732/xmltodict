@@ -77,6 +77,31 @@ class _DictSAXHandler:
             return attrs
         return self.dict_constructor(zip(attrs[0::2], attrs[1::2]))
 
+    def _snapshot_path(self):
+        # The live self.path list (and the attribute dictionaries held in its
+        # tuples) is mutated in place as parsing continues: tuples are popped
+        # when elements close and ancestor attrs are reused across sibling
+        # events. Hand a streaming callback its own independent copy so a path
+        # retained by the caller keeps describing this element's ancestors and
+        # mutations made to one delivered record cannot leak into another
+        # record or into subsequent parsing. The snapshot is not retained here,
+        # so parser memory stays bounded by the current nesting depth rather
+        # than the number of consumed events.
+        snapshot = []
+        for name, attrs in self.path:
+            if attrs is None:
+                snapshot.append((name, None))
+                continue
+            copied_attrs = self.dict_constructor()
+            for key, value in attrs.items():
+                if isinstance(value, Mapping):
+                    # Namespace declarations arrive as a nested mapping under
+                    # the 'xmlns' key; copy it as well for full isolation.
+                    value = self.dict_constructor(value)
+                copied_attrs[key] = value
+            snapshot.append((name, copied_attrs))
+        return snapshot
+
     def startNamespaceDecl(self, prefix, uri):
         self.namespace_declarations[prefix or ''] = uri
 
@@ -128,7 +153,7 @@ class _DictSAXHandler:
             else:
                 item = data
 
-            should_continue = self.item_callback(self.path, item)
+            should_continue = self.item_callback(self._snapshot_path(), item)
             if not should_continue:
                 raise ParsingInterrupted
             # Reset state for the parent context without keeping a reference to
@@ -256,6 +281,15 @@ def parse(xml_input, encoding=None, expat=expat, process_namespaces=False,
     root to the item (name-attribs pairs), and the `item` (dict). If the
     callback's return value is false-ish, parsing will be stopped with the
     :class:`ParsingInterrupted` exception.
+
+    Each callback receives a fresh, independent snapshot of `path`: the list,
+    its tuples, and the attribute dictionaries (including nested namespace
+    declarations) are copies, so a path retained by the callback keeps
+    describing that element's ancestors after parsing continues or finishes,
+    and mutating one delivered path cannot affect any other delivery or the
+    parser's internal state. The parser itself retains no snapshots, so its
+    memory use is bounded by the current nesting depth rather than the number
+    of items already delivered.
 
     Streaming example::
 
